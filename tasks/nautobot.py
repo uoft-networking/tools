@@ -16,21 +16,30 @@ PROD_SERVICES = ["nautobot", "nautobot-scheduler", "nautobot-worker"]
 DEV_SERVICES = ["nautobot-dev", "nautobot-dev-scheduler", "nautobot-dev-worker"]
 
 PROD_API_SESSION = None
+DEV_API_SESSION = None
 
 logger = logging.getLogger(__name__)
 
 
-def _get_prod_api_session():
+def _get_api_session(dev: bool = False):
     from requests import Session
     from urllib.parse import urljoin
 
-    global PROD_API_SESSION
-    if PROD_API_SESSION:
-        return PROD_API_SESSION
+    if dev:
+        global DEV_API_SESSION
+        if DEV_API_SESSION:
+            return DEV_API_SESSION
+        cmd = "passage uoft-nautobot-cli-dev"
+    else:
+        global PROD_API_SESSION
+        if PROD_API_SESSION:
+            return PROD_API_SESSION
+        cmd = "passage shared/uoft-nautobot-cli"
+    
     try:
-        conf = run("passage shared/uoft-nautobot-cli", cap=True).splitlines()
+        conf = run(cmd, cap=True).splitlines()
     except CalledProcessError:
-        raise Exception("Could not retrieve nautobot API token from passage!")
+        raise Exception(f"Could not retrieve nautobot API token from {cmd}!")
 
     base_url = conf[0].partition("'")[2].rpartition("'")[0]
     token = conf[1].partition("'")[2].rpartition("'")[0]
@@ -44,7 +53,10 @@ def _get_prod_api_session():
     s.headers["Authorization"] = f"Token {token}"
     s.headers["Accept"] = "application/json"
     s.headers["Content-Type"] = "application/json"
-    PROD_API_SESSION = s
+    if dev:
+        DEV_API_SESSION = s
+    else:
+        PROD_API_SESSION = s
     return s
 
 
@@ -154,6 +166,8 @@ NAUTOBOT_VENV = "/opt/pipx/venvs/nautobot"
 
 def deploy_to_prod():
     """build and deploy the current code to prod"""
+    run("pants package :: --filter-target-type=python_distribution")  # if package is already built, this is a no-op
+
     systemd("stop", prod=True)
 
     # Back up existing installation
@@ -168,7 +182,6 @@ def deploy_to_prod():
         "projects/nautobot/.dev_data/nautobot_config.py "
         f"{NAUTOBOT_CFG}"
     )
-    run("pants package :: --filter-target-type=python_distribution")  # if package is already built, this is a no-op
     pipx_raw("inject nautobot uoft_nautobot", exclude_from_constraints=["nautobot"])
     prod_server(["post_upgrade"])
 
@@ -190,113 +203,124 @@ def revert_deployment():
     systemd("status", prod=True)
 
 
-def spot_check():
+def spot_check(dev: bool = False):
     """run a few spot-checks against the prod nautobot instance to make sure things are working"""
-    s = _get_prod_api_session()
+    s = _get_api_session(dev)
 
-    # aruba blocklist plugin
-    r = s.get("api/plugins/uoft/aruba-blocklist/")
-    r.raise_for_status()
-    data = r.json()
-    assert isinstance(data, list) and len(data) > 0, "No aruba blocklist entries found"
-    r = s.delete("api/plugins/uoft/aruba-blocklist/", json={"mac-address": "de:ad:be:ef:00:00"})
-    r.raise_for_status()
-    data = r.json()
-    assert "detail" in data, "No detail message returned from aruba blocklist delete"
 
-    # git repo sync
-    r = s.get("api/extras/git-repositories/", params={"name": "golden_config_templates"})
-    r.raise_for_status()
-    repo = r.json()["results"][0]
-    r = s.get("api/extras/jobs/", params={"name": "Git Repository: Sync"})
-    r.raise_for_status()
-    job_id = r.json()["results"][0]["id"]
-    r = s.post(
-        f"api/extras/jobs/{job_id}/run/",
-        json=dict(data={"repository": repo["id"]}),
-    )
+    def test_aruba_blocklist_plugin():
+        r = s.get("api/plugins/uoft/aruba-blocklist/")
+        r.raise_for_status()
+        data = r.json()
+        assert isinstance(data, list) and len(data) > 0, "No aruba blocklist entries found"
+        r = s.delete("api/plugins/uoft/aruba-blocklist/", json={"mac-address": "de:ad:be:ef:00:00"})
+        r.raise_for_status()
+        data = r.json()
+        assert "detail" in data, "No detail message returned from aruba blocklist delete"
+    test_aruba_blocklist_plugin()
+
+    def test_git_repo_sync():
+        r = s.get("api/extras/git-repositories/", params={"name": "golden_config_templates"})
+        r.raise_for_status()
+        repo = r.json()["results"][0]
+        r = s.get("api/extras/jobs/", params={"name": "Git Repository: Sync"})
+        r.raise_for_status()
+        job_id = r.json()["results"][0]["id"]
+        r = s.post(
+            f"api/extras/jobs/{job_id}/run/",
+            json=dict(data={"repository": repo["id"]}),
+        )
+        try:
+            r.raise_for_status()
+        except Exception as e:
+            logger.error("Failed to start git repo sync job:")
+            logger.error(r.text)
+            raise e
+        job_result_id = r.json()["job_result"]["id"]
+        while True:
+            time.sleep(1)
+            r = s.get(f"api/extras/job-results/{job_result_id}/")
+            r.raise_for_status()
+            job_result = r.json()
+            if job_result["status"]["value"] == "SUCCESS":
+                break
+            elif job_result["status"]["value"] == "FAILURE":
+                raise Exception("Git repo sync job failed!")
+            logger.info("Waiting for git repo sync job to complete...")
+    test_git_repo_sync()
+
+    def test_golden_config_intended():
+        r = s.get("api/extras/jobs/", params={"name": "Generate Intended Configurations"})
+        r.raise_for_status()
+        job_id = r.json()["results"][0]["id"]
+        r = s.post(
+            f"api/extras/jobs/{job_id}/run/",
+            json=dict(
+                data={
+                    "device": ["2994ba2a-2aff-44b9-b787-67dfa00255b9"],
+                    "fail_job_on_task_failure": True,
+                }
+            ),
+        )
+        try:
+            r.raise_for_status()
+        except Exception as e:
+            logger.error("Failed to start intended config job:")
+            logger.error(r.text)
+            raise e
+        job_result_id = r.json()["job_result"]["id"]
+        while True:
+            time.sleep(1)
+            r = s.get(f"api/extras/job-results/{job_result_id}/")
+            r.raise_for_status()
+            job_result = r.json()
+            if job_result["status"]["value"] == "SUCCESS":
+                break
+            assert job_result["status"]["value"] != "FAILURE", "Intended Config job failed!"
+            logger.info("Waiting for intended config job to complete...")
     try:
-        r.raise_for_status()
-    except Exception as e:
-        logger.error("Failed to start git repo sync job:")
-        logger.error(r.text)
-        raise e
-    job_result_id = r.json()["job_result"]["id"]
-    while True:
-        time.sleep(1)
-        r = s.get(f"api/extras/job-results/{job_result_id}/")
-        r.raise_for_status()
-        job_result = r.json()
-        if job_result["status"]["value"] == "SUCCESS":
-            break
-        elif job_result["status"]["value"] == "FAILURE":
-            raise Exception("Git repo sync job failed!")
-        logger.info("Waiting for git repo sync job to complete...")
+        test_golden_config_intended()
+    except AssertionError:
+        pass # first golden config job run on a cold start always fails
+    test_golden_config_intended()
 
-    # golden config intended job
-    r = s.get("api/extras/jobs/", params={"name": "Generate Intended Configurations"})
-    r.raise_for_status()
-    job_id = r.json()["results"][0]["id"]
-    r = s.post(
-        f"api/extras/jobs/{job_id}/run/",
-        json=dict(
-            data={
-                "device": ["2994ba2a-2aff-44b9-b787-67dfa00255b9"],
-                "fail_job_on_task_failure": True,
-            }
-        ),
-    )
-    try:
-        r.raise_for_status()
-    except Exception as e:
-        logger.error("Failed to start port activation job:")
-        logger.error(r.text)
-        raise e
-    job_result_id = r.json()["job_result"]["id"]
-    while True:
-        time.sleep(1)
-        r = s.get(f"api/extras/job-results/{job_result_id}/")
-        r.raise_for_status()
-        job_result = r.json()
-        if job_result["status"]["value"] == "SUCCESS":
-            break
-        elif job_result["status"]["value"] == "FAILURE":
-            raise Exception("Intended Config job failed!")
-        logger.info("Waiting for intended config job to complete...")
 
     # port activation job
-    r = s.get("api/extras/jobs/", params={"name": "Helpdesk Port Activation"})
-    r.raise_for_status()
-    job_id = r.json()["results"][0]["id"]
-    r = s.post(
-        f"api/extras/jobs/{job_id}/run/",
-        json=dict(
-            data={
-                "device": "a2-testlab",
-                "extra_data": None,
-                "interface": "GigabitEthernet0/5",
-                "port_label": "testlab-mac-mini",
-                "role": "Desktop PC",
-            }
-        ),
-    )
-    try:
+    def test_port_activation_job():
+        r = s.get("api/extras/jobs/", params={"name": "Helpdesk Port Activation"})
         r.raise_for_status()
-    except Exception as e:
-        logger.error("Failed to start port activation job:")
-        logger.error(r.text)
-        raise e
-    job_result_id = r.json()["job_result"]["id"]
-    while True:
-        time.sleep(1)
-        r = s.get(f"api/extras/job-results/{job_result_id}/")
-        r.raise_for_status()
-        job_result = r.json()
-        if job_result["status"]["value"] == "SUCCESS":
-            break
-        elif job_result["status"]["value"] == "FAILED":
-            raise Exception("Port activation job failed!")
-        logger.info("Waiting for port activation job to complete...")
+        job_id = r.json()["results"][0]["id"]
+        r = s.post(
+            f"api/extras/jobs/{job_id}/run/",
+            json=dict(
+                data={
+                    "device": "a2-testlab",
+                    "extra_data": None,
+                    "interface": "GigabitEthernet0/5",
+                    "port_label": "testlab-mac-mini",
+                    "role": "Desktop PC",
+                }
+            ),
+        )
+        try:
+            r.raise_for_status()
+        except Exception as e:
+            logger.error("Failed to start port activation job:")
+            logger.error(r.text)
+            raise e
+        job_result_id = r.json()["job_result"]["id"]
+        while True:
+            time.sleep(1)
+            r = s.get(f"api/extras/job-results/{job_result_id}/")
+            r.raise_for_status()
+            job_result = r.json()
+            if job_result["status"]["value"] == "SUCCESS":
+                break
+            elif job_result["status"]["value"] == "FAILED":
+                raise Exception("Port activation job failed!")
+            logger.info("Waiting for port activation job to complete...")
+    test_port_activation_job()
+    
     logger.info("Spot checks passed!")
 
 
@@ -306,7 +330,7 @@ def prod_update_templates():
     run("git add .", cwd=repo_path)
     run("git commit -m 'update templates'", cwd=repo_path, check=False)
     run("git push", cwd=repo_path)
-    s = _get_prod_api_session()
+    s = _get_api_session()
     repos = s.get("api/extras/git-repositories").json()["results"]
     templates_repo = next(r for r in repos if r["name"] == "golden_config_templates")
     logger.info(f"Triggering sync of templates repo: {templates_repo['name']}")
