@@ -29,6 +29,7 @@
     "napalm>=4.1",
     "nautobot @ git+https://github.com/utsc-networking/nautobot@utsc-custom",
     "nautobot-device-onboarding>=3.0",
+    "nautobot_firewall_models>=2.2",
     "nautobot_golden_config>=2.3",
     "nautobot_ssot>=2.7",
     "netmiko>=4.0",
