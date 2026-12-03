@@ -1162,38 +1162,70 @@ def rebuild_switch(
         "Select a manufacturer for this switch",
     )
 
-    logger.info(f"Loading list of available {manufacturer} Device Types from Nautobot...")
-    device_type, dt_id = _select_from_queryset(
-        prompt,
-        nb,
-        nb.dcim.device_types.filter(manufacturer=manufacturer_id),
-        "device_type",
-        "Select a device type for this switch",
-        key="model",
-        fuzzy_search=True,
-    )
 
-    logger.info("Checking to see if this device type has been deployed before...")
-    if nb.dcim.devices.count(device_type=dt_id) == 0:
-        if not prompt.get_bool(
-            var="confirm_device_type",
-            description=f"There are currently 0 switches in Nautobot with device type '{device_type}'. "
-            "Are you sure you want to use this device type?",
-        ):
-            return
-
-    platforms = nb.dcim.platforms.filter(manufacturer=manufacturer_id)
-    if len(platforms) > 1:
-        platform = prompt.get_from_choices(
-            "platform",
-            [p.name for p in platforms],
-            "Select a platform for this switch",
+    def _get_device_type():
+        device_type, dt_id = _select_from_queryset(
+            prompt,
+            nb.dcim.device_types.filter(manufacturer=manufacturer_id),
+            "device_type",
+            "Select a device type for this switch",
+            key="model",
+            fuzzy_search=True,
         )
-        platform = next(p for p in platforms if p.name == platform)
-    elif len(platforms) == 1:
-        platform = platforms[0]
+
+        logger.info("Checking to see if this device type has been deployed before...")
+        if nb.dcim.devices.count(device_type=dt_id) == 0:
+            if not prompt.get_bool(
+                var="confirm_device_type",
+                description=f"There are currently 0 switches in Nautobot with device type '{device_type}'. "
+                "Are you sure you want to use this device type?",
+            ):
+                return _get_device_type()
+        return device_type, dt_id
+
+
+    logger.info(f"Loading list of available {manufacturer} Device Types from Nautobot...")
+    device_type, dt_id = _get_device_type()
+
+    # Software Version
+    def _new_software_version():
+        version = prompt.get_string("version", "Enter the software version for this switch")
+        logger.info(f"Creating new software version '{version}'...")
+        version_record = nb.dcim.software_versions.create(
+            platform=platform_id, version=version, status={"name": "Active"}
+        )
+        return version, t.cast(str, version_record.id)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+    logger.info("Updating Software platform...")
+    platforms = nb.dcim.platforms.filter(manufacturer=manufacturer_id)
+    match len(platforms):
+        case 0:
+            logger.info(f"No platform defined for {manufacturer}, skipping...")
+            platform = platform_id = None
+        case 1:
+            platform = platforms[0].name
+            platform_id = platforms[0].id
+        case _:
+            platform, platform_id = _select_from_queryset(
+                prompt, 
+                platforms, 
+                'software_platform', 
+                "Select a software platform to use for this switch",
+            )
+    if not platform:
+        version = version_id = None
     else:
-        platform = None
+        version, version_id = _select_from_queryset(
+            prompt,
+            nb.dcim.software_versions.filter(platform=platform_id),
+            "software_version",
+            "Select a software version for this switch",
+            key="version",
+            create_new_callback=_new_software_version,
+        )
+        logger.info(f"Selected software version {version}")
+
     # find all interfaces / console ports / power ports associated with this device which came from the old device type
     # delete them
     old_interfaces = [i.name for i in nb.dcim.interface_templates.filter(device_type=device.device_type.id)]
@@ -1220,8 +1252,10 @@ def rebuild_switch(
     logger.info("Updating device type...")
     device.manufacturer = manufacturer
     device.device_type = dt_id
-    if platform:
-        device.platform = platform
+    if platform_id:
+        device.platform = platform_id
+    if version_id:
+        device.software_version = version_id
 
     if set_status_to_planned:
         device.status = "Planned"
@@ -1631,4 +1665,4 @@ def latest_backup_job_succeeded():
 
 
 def _debug():
-    new_switch()
+    rebuild_switch()
