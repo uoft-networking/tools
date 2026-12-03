@@ -3,9 +3,20 @@ from pathlib import Path
 
 from uoft.core.api import APIBase
 from uoft.core.types import SecretStr
-from uoft.core import logging
+from uoft.core import logging, BaseSettings
 
 logger = logging.getLogger(__name__)
+
+
+class Settings(BaseSettings):
+    host: str
+    token: SecretStr
+
+    class Config(BaseSettings.Config):
+        app_name = "splunk"
+
+    def get_api_connection(self):
+        return API(host=self.host, token=self.token, verify=False)
 
 
 class API(APIBase):
