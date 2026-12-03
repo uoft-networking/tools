@@ -2,11 +2,11 @@ from dataclasses import dataclass
 from functools import cached_property
 from time import sleep
 import typing as t
-import os
+import sys
 
 from pexpect import TIMEOUT
 from uoft.core.console import console
-from uoft.ssh.util import get_ssh_session
+from uoft.ssh.util import get_ssh_session, UnknownHostKey
 from uoft.ssh.conf import Settings as SSHSettings
 from uoft.core import logging
 from uoft.core import BaseSettings, SecretStr
@@ -50,12 +50,29 @@ def _terminal_server_ssh_session(
         username = f"{creds.username}:port{port}"
         extra_args = []
 
-    ssh = get_ssh_session(
-        host=terminal_server,
-        username=username,
-        password=creds.password.get_secret_value(),
-        extra_args=extra_args,
-    )
+    try:
+        ssh = get_ssh_session(
+            host=terminal_server,
+            username=username,
+            password=creds.password.get_secret_value(),
+            extra_args=extra_args,
+        )
+    except UnknownHostKey:
+        if not sys.stdin.isatty():
+            raise
+        print(f"Connection to {terminal_server} failed because your ssh client doesn't have a host key stored for it.")
+        print("If this is your first time connecting to it, that's normal. If not, it can be a sign that something's gone wrong")
+        res = input("Would you like to continue connecting to it? [Yn]")
+        if not res:
+            exit(1)
+        if res.strip()[0].lower() != 'y':
+            exit(1)
+        ssh = get_ssh_session(
+            host=terminal_server,
+            username=username,
+            password=creds.password.get_secret_value(),
+            extra_args=extra_args,
+        )
 
     return ssh
 
