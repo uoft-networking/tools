@@ -340,6 +340,113 @@ def cd(path: Path | str):
     finally:
         os.chdir(old_cwd)
 
+def _print_func_source(func):
+    source = inspect.getsource(func)
+    logger.info("Without --dry-run, this command would have executed:")
+    console.print(Syntax(source, "python", theme="ansi_dark"))
+
+def _get_all_tasks(mod):
+    """For a given task file (python module), return all of the tasks defined in it
+
+    a task is defined as a public function (not starting with an underscore)
+    that is defined in (not imported into) the module
+    """
+    if hasattr(mod, "__lazy_imports__"):
+        skiplist: list[str] = mod.__lazy_imports__
+    else:
+        skiplist = []
+
+    for name in mod.__dict__:
+        if name in skiplist:
+            continue
+        if name.startswith("_"):
+            continue
+        obj = mod.__dict__[name]
+        if not inspect.isfunction(obj):
+            continue
+        if inspect.getmodule(obj) != mod:
+            continue
+        yield obj
+
+
+def _typer_app_from_module(mod, default_context_settings, name=None):
+    if name is None:
+        name = mod.__name__
+
+    if hasattr(mod, "app") and isinstance(mod.app, typer.Typer):
+        return mod.app
+
+    app = typer.Typer(
+        name=mod.__name__,
+        help=mod.__doc__,
+        context_settings=default_context_settings,
+    )
+
+    @app.callback()
+    def _(ctx: typer.Context):
+        if ctx.obj and ctx.obj.get("dry_run") and ctx.invoked_subcommand:
+            func = typer.main.get_group(app).commands.get(ctx.invoked_subcommand)
+            _print_func_source(func)
+            raise typer.Exit(0)
+
+    for task in _get_all_tasks(mod):
+        app.command(context_settings=default_context_settings)(task)
+    return app
+
+
+def _install_completion_in_virtualenv(ctx: typer.Context, value: bool):
+    if not value:
+        return
+    if ctx.resilient_parsing:
+        return
+    prog = Path(__file__).resolve()
+    line = f'eval "$({prog} --show-completion)"\n'
+    script = Path(".venv/bin/activate")
+    if line not in script.read_text():
+        with script.open("a") as f:
+            f.write("\n")
+            f.write(line)
+        logger.info("Completion installed in .venv/bin/activate")
+        logger.info("Completion will take effect once you re-activate the virtualenv")
+    else:
+        logger.info("Completion already installed in .venv/bin/activate")
+    raise typer.Exit(0)
+
+
+def _get_vscode_debug_launcher_url(port: int):
+    launch_config = {
+        "name": "Python: Remote Attach",
+        "type": "python",
+        "request": "attach",
+        "connect": {"host": "localhost", "port": port},
+        "pathMappings": [{"localRoot": "${workspaceFolder}", "remoteRoot": str(REPO_ROOT)}],
+        "justMyCode": False,
+    }
+    launch_config = json.dumps(launch_config)
+    return f"vscode://fabiospampinato.vscode-debug-launcher/launch?args={launch_config}"
+
+
+def _vscode_debug(port: int):
+    import subprocess
+
+    # Why do we run the `vscode://fabiospampinato.vscode-debug-launcher` url through the BROWSER script instead of 
+    # using `code --open-url`? because the `code` tool in vscode SSH-remote sessions specifically ignores `--open-url`
+    vscode_browser_script = os.environ.get('BROWSER')
+    if not vscode_browser_script:
+        raise Exception("VS Code shell environment not set up: $BROWSER env var not set")
+    if not Path(vscode_browser_script).exists():
+        raise Exception("VS Code shell environment stale: $BROWSER points to a non-existant file")
+
+    launch_config = json.dumps({
+        "name": "Python: Remote Attach",
+        "type": "python",
+        "request": "attach",
+        "connect": {"host": "localhost", "port": port},
+        "pathMappings": [{"localRoot": "${workspaceFolder}", "remoteRoot": str(REPO_ROOT)}],
+        "justMyCode": False,
+    })
+    debug_launcher_url_string = f"vscode://fabiospampinato.vscode-debug-launcher/launch?args={launch_config}"
+    subprocess.run([vscode_browser_script, debug_launcher_url_string])
 
 def _create_root_app():
     def prettyprinter_result_callback(result, *args, **kwargs):
@@ -367,78 +474,8 @@ def _create_root_app():
         context_settings=default_context_settings,
     )
 
-    def print_func_source(func):
-        source = inspect.getsource(func)
-        logger.info("Without --dry-run, this command would have executed:")
-        console.print(Syntax(source, "python", theme="ansi_dark"))
-
-    def get_all_tasks(mod):
-        """For a given task file (python module), return all of the tasks defined in it
-
-        a task is defined as a public function (not starting with an underscore)
-        that is defined in (not imported into) the module
-        """
-        if hasattr(mod, "__lazy_imports__"):
-            skiplist: list[str] = mod.__lazy_imports__
-        else:
-            skiplist = []
-
-        for name in mod.__dict__:
-            if name in skiplist:
-                continue
-            if name.startswith("_"):
-                continue
-            obj = mod.__dict__[name]
-            if not inspect.isfunction(obj):
-                continue
-            if inspect.getmodule(obj) != mod:
-                continue
-            yield obj
-
-    def typer_app_from_module(mod, name=None):
-        if name is None:
-            name = mod.__name__
-
-        if hasattr(mod, "app") and isinstance(mod.app, typer.Typer):
-            return mod.app
-
-        app = typer.Typer(
-            name=mod.__name__,
-            help=mod.__doc__,
-            context_settings=default_context_settings,
-        )
-
-        @app.callback()
-        def _(ctx: typer.Context):
-            if ctx.obj and ctx.obj.get("dry_run") and ctx.invoked_subcommand:
-                func = typer.main.get_group(app).commands.get(ctx.invoked_subcommand)
-                print_func_source(func)
-                raise typer.Exit(0)
-
-        for task in get_all_tasks(mod):
-            app.command(context_settings=default_context_settings)(task)
-        return app
-
-    def _install_completion_in_virtualenv(ctx: typer.Context, value: bool):
-        if not value:
-            return
-        if ctx.resilient_parsing:
-            return
-        prog = Path(__file__).resolve()
-        line = f'eval "$({prog} --show-completion)"\n'
-        script = Path(".venv/bin/activate")
-        if line not in script.read_text():
-            with script.open("a") as f:
-                f.write("\n")
-                f.write(line)
-            logger.info("Completion installed in .venv/bin/activate")
-            logger.info("Completion will take effect once you re-activate the virtualenv")
-        else:
-            logger.info("Completion already installed in .venv/bin/activate")
-        raise typer.Exit(0)
-
     _tasks_module = import_module("tasks.tasks")
-    app.registered_commands.extend(typer_app_from_module(_tasks_module).registered_commands)
+    app.registered_commands.extend(_typer_app_from_module(_tasks_module, default_context_settings).registered_commands)
 
     TASKS = REPO_ROOT / "tasks"
     for file in TASKS.iterdir():
@@ -452,7 +489,7 @@ def _create_root_app():
             continue
         mod_name = file.stem
         mod = import_module(f"tasks.{mod_name}")
-        sub_app = typer_app_from_module(mod, name=mod_name)
+        sub_app = _typer_app_from_module(mod, default_context_settings, name=mod_name)
         app.add_typer(
             sub_app,
             name=f"{mod_name}.",  # add a trailinig dot to the name to distinguish task groups from tasks
@@ -462,7 +499,7 @@ def _create_root_app():
 
     if REPO_ROOT.joinpath("hazmat/tasks.py").exists():
         mod = import_module("hazmat.tasks")
-        sub_app = typer_app_from_module(mod, name="hazmat")
+        sub_app = _typer_app_from_module(mod, default_context_settings, name="hazmat")
         app.add_typer(
             sub_app,
             name="hazmat.",
@@ -470,70 +507,6 @@ def _create_root_app():
             context_settings=default_context_settings,
         )
 
-    def _get_vscode_debug_launcher_url(port: int):
-        launch_config = {
-            "name": "Python: Remote Attach",
-            "type": "python",
-            "request": "attach",
-            "connect": {"host": "localhost", "port": port},
-            "pathMappings": [{"localRoot": "${workspaceFolder}", "remoteRoot": str(REPO_ROOT)}],
-            "justMyCode": False,
-        }
-        launch_config = json.dumps(launch_config)
-        return f"vscode://fabiospampinato.vscode-debug-launcher/launch?args={launch_config}"
-
-    def _handle_vscode_remote(vscode_ipc: str, port: int):
-        # the VSCode Remote extension does not support `code --open-url {url}` with a `vscode://` extension
-        # This may change in the future, but for now we need to bypass this limitation by using the VSCode IPC
-        # socket to send the `vscode://` url to the VSCode instance server directly
-        import requests
-
-        from urllib3.connection import HTTPConnection
-        from urllib3.connectionpool import HTTPConnectionPool
-        from requests.adapters import HTTPAdapter
-
-        class VSCodeIPCConnection(HTTPConnection):
-            def __init__(self):
-                super().__init__("localhost")
-
-            def connect(self):
-                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self.sock.connect(vscode_ipc)
-
-        class VSCodeIPCConnectionPool(HTTPConnectionPool):
-            def __init__(self):
-                super().__init__("localhost")
-
-            def _new_conn(self):  # pyright: ignore[reportIncompatibleMethodOverride]
-                return VSCodeIPCConnection()
-
-        class VSCodeIPCAdapter(HTTPAdapter):
-            def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
-                return VSCodeIPCConnectionPool()
-
-        session = requests.Session()
-        session.mount("vscode://", VSCodeIPCAdapter())
-        r = session.post(
-            "vscode://",
-            headers={"content-type": "application/json", "accept": "application/json"},
-            json={
-                "type": "openExternal",
-                "uris": [_get_vscode_debug_launcher_url(port)],
-            },
-        )
-        r.raise_for_status()
-
-    def vscode_debug_legacy(port: int):
-        vscode_ipc = os.environ.get("VSCODE_IPC_HOOK_CLI")
-        if vscode_ipc:
-            # If VSCode is running in a remote SSH or container session, this gets pretty complex
-            _handle_vscode_remote(vscode_ipc, port)
-        else:
-            # If VSCode is running locally (ie not using the Remote SSH or Remote Containers extensions),
-            # this is pretty straightforward
-            import subprocess
-
-            subprocess.run(["code", "--open-url", _get_vscode_debug_launcher_url(port)])
 
     @app.callback()
     def _(
@@ -585,7 +558,7 @@ def _create_root_app():
             # If we're in a local vscode terminal session, we need to tell VSCode to connect to the debug adapter
             # using fabiospampinato.vscode-debug-launcher extension
             if os.environ.get("TERM_PROGRAM") == "vscode":
-                vscode_debug_legacy(port)
+                _vscode_debug(port)
 
             # If we're not in a VSCode terminal window, we will need to prompt the user to connect to the debug adapter
             # with their preferred editor's debugger
@@ -595,7 +568,7 @@ def _create_root_app():
         if dry_run:
             if ctx.invoked_subcommand and (func := typer.main.get_group(app).commands.get(ctx.invoked_subcommand)):
                 if not isinstance(func, TyperGroup):
-                    print_func_source(func)
+                    _print_func_source(func)
                     raise typer.Exit(0)
                 # TODO: fix this somehow
                 # ex `./run --dry-run repo. lock` results in `ctx.inoked_subcommand` being `repo.`, not `repo. lock`
